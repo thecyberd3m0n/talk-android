@@ -47,6 +47,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.Executor;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
@@ -58,11 +59,18 @@ public class WebRtcAudioManager {
     private final WebRtcBluetoothManager bluetoothManager;
     private final boolean useProximitySensor;
     private final AudioManager audioManager;
+    private final Executor ipcExecutor;
+    private final boolean asyncAudioIpc;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private int startGeneration = 0;
+    @Nullable private AudioDeviceInfo cachedCommunicationDevice = null;
+    private boolean hasCachedCommunicationDevice = false;
+    @Nullable private AudioManager.OnCommunicationDeviceChangedListener communicationDeviceChangedListener;
     private AudioManagerListener audioManagerListener;
     private AudioManagerState amState;
-    private int savedAudioMode = AudioManager.MODE_INVALID;
-    private boolean savedIsSpeakerPhoneOn = false;
-    private boolean savedIsMicrophoneMute = false;
+    private volatile int savedAudioMode = AudioManager.MODE_INVALID;
+    private volatile boolean savedIsSpeakerPhoneOn = false;
+    private volatile boolean savedIsMicrophoneMute = false;
     private boolean hasWiredHeadset = false;
     private boolean bluetoothPreferredForCall = false;
 
@@ -99,10 +107,13 @@ public class WebRtcAudioManager {
     private WebRtcAudioManager(
             Context context,
             boolean useProximitySensor,
-            @Nullable PowerManagerUtils powerManagerUtils) {
+            @Nullable PowerManagerUtils powerManagerUtils,
+            @Nullable Executor ipcExecutor) {
         Log.d(TAG, "ctor");
         ThreadUtils.checkIsOnMainThread();
         this.context = context;
+        this.asyncAudioIpc = ipcExecutor != null;
+        this.ipcExecutor = ipcExecutor != null ? ipcExecutor : Runnable::run;
         audioManager = ((AudioManager) context.getSystemService(Context.AUDIO_SERVICE));
         bluetoothManager = WebRtcBluetoothManager.create(context, this);
         wiredHeadsetReceiver = new WiredHeadsetReceiver();
@@ -146,7 +157,15 @@ public class WebRtcAudioManager {
             Context context,
             boolean useProximitySensor,
             @Nullable PowerManagerUtils powerManagerUtils) {
-        return new WebRtcAudioManager(context, useProximitySensor, powerManagerUtils);
+        return create(context, useProximitySensor, powerManagerUtils, null);
+    }
+
+    public static WebRtcAudioManager create(
+            Context context,
+            boolean useProximitySensor,
+            @Nullable PowerManagerUtils powerManagerUtils,
+            @Nullable Executor ipcExecutor) {
+        return new WebRtcAudioManager(context, useProximitySensor, powerManagerUtils, ipcExecutor);
     }
 
     public void startBluetoothManager() {
@@ -205,29 +224,8 @@ public class WebRtcAudioManager {
         this.audioManagerListener = audioManagerListener;
         amState = AudioManagerState.RUNNING;
 
-        // Store current audio state so we can restore it when stop() is called.
-        savedAudioMode = audioManager.getMode();
-        savedIsSpeakerPhoneOn = audioManager.isSpeakerphoneOn();
-        savedIsMicrophoneMute = audioManager.isMicrophoneMute();
-
         audioFocusChangeListener = this::onAudioFocusChange;
-
-        // Request audio focus for a long-running call (delivered on the main thread).
         audioFocusRequest = buildCallAudioFocusRequest(audioFocusChangeListener);
-        int result = audioManager.requestAudioFocus(audioFocusRequest);
-        if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-            Log.d(TAG, "Audio focus request granted for VOICE_CALL streams");
-        } else {
-            Log.e(TAG, "Audio focus request failed");
-        }
-
-        // Start by setting MODE_IN_COMMUNICATION as default audio mode. It is
-        // required to be in this mode when playout and/or recording starts for
-        // best possible VoIP performance.
-        audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
-
-        // Always disable microphone mute during a WebRTC call.
-        setMicrophoneMute(false);
 
         // Set initial device states.
         userSelectedAudioDevice = AudioDevice.NONE;
@@ -238,12 +236,31 @@ public class WebRtcAudioManager {
         phoneCallActive = false;
         lastReportedAudioDeviceForUi = AudioDevice.NONE;
         lastReportedAudioRouteReady = false;
+        cachedCommunicationDevice = null;
+        hasCachedCommunicationDevice = false;
         audioDevices.clear();
         internalAudioDevices.clear();
         wiredRouteRefreshPending = false;
 
-        audioManager.registerAudioDeviceCallback(wiredAudioDeviceCallback, null);
+        audioManager.registerAudioDeviceCallback(wiredAudioDeviceCallback, mainHandler);
         proximitySensor.start();
+        registerReceiver(wiredHeadsetReceiver, new IntentFilter(Intent.ACTION_HEADSET_PLUG));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            registerModeChangedListener();
+            if (asyncAudioIpc) {
+                communicationDeviceChangedListener = device -> {
+                    cachedCommunicationDevice = device;
+                    hasCachedCommunicationDevice = true;
+                    if (amState == AudioManagerState.RUNNING && externalAudioRouter == null) {
+                        notifyAudioRouteStateIfChanged(false);
+                    }
+                };
+                audioManager.addOnCommunicationDeviceChangedListener(
+                    context.getMainExecutor(),
+                    communicationDeviceChangedListener
+                );
+            }
+        }
 
         boolean startWithExternalRoute = initialExternalRouter != null
             && initialExternalDevice != null
@@ -268,26 +285,64 @@ public class WebRtcAudioManager {
                 + ", pending=" + externalRoute.getPendingDevice());
             requestExternalAudioDevice(deviceToRequest);
             notifyAudioRouteStateIfChanged(true);
-        } else {
-            hasWiredHeadset = hasWiredHeadset();
-            startBluetoothManager();
-            // Do initial selection of audio device. This setting can later be changed
-            // either by adding/removing a BT or wired headset or by covering/uncovering
-            // the proximity sensor.
-            updateAudioDeviceState();
         }
 
-        // Register receiver for broadcast intents related to adding/removing a
-        // wired headset.
-        registerReceiver(wiredHeadsetReceiver, new IntentFilter(Intent.ACTION_HEADSET_PLUG));
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            registerModeChangedListener();
-        }
-        // A phone call that is already active ends with the delayed focus gain, or from API 31 with a mode change.
-        if (isPhoneCallMode(savedAudioMode)) {
-            setPhoneCallActive(true);
-        }
-        Log.d(TAG, "AudioManager started");
+        final int generation = ++startGeneration;
+        final AudioFocusRequest focusRequest = audioFocusRequest;
+        ipcExecutor.execute(() -> {
+            // Store current audio state so we can restore it when stop() is called.
+            int previousMode = audioManager.getMode();
+            savedAudioMode = previousMode;
+            savedIsSpeakerPhoneOn = audioManager.isSpeakerphoneOn();
+            savedIsMicrophoneMute = audioManager.isMicrophoneMute();
+
+            int result = audioManager.requestAudioFocus(focusRequest);
+            if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                Log.d(TAG, "Audio focus request granted for VOICE_CALL streams");
+            } else {
+                Log.e(TAG, "Audio focus request failed");
+            }
+
+            // Start by setting MODE_IN_COMMUNICATION as default audio mode. It is
+            // required to be in this mode when playout and/or recording starts for
+            // best possible VoIP performance.
+            audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+
+            // Always disable microphone mute during a WebRTC call.
+            setMicrophoneMuteNow(false);
+
+            boolean wiredHeadset = !startWithExternalRoute && hasWiredHeadset();
+            AudioDeviceInfo initialCommDevice =
+                (!startWithExternalRoute && asyncAudioIpc && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+                    ? queryCommunicationDevice()
+                    : null;
+
+            Runnable finishStart = () -> {
+                if (amState != AudioManagerState.RUNNING || startGeneration != generation) {
+                    return;
+                }
+                if (asyncAudioIpc && !hasCachedCommunicationDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    cachedCommunicationDevice = initialCommDevice;
+                    hasCachedCommunicationDevice = true;
+                }
+                if (externalAudioRouter == null) {
+                    hasWiredHeadset = wiredHeadset;
+                    startBluetoothManager();
+                    updateAudioDeviceState();
+                }
+                // A phone call that is already active ends with the delayed focus gain, or from API 31 with a mode
+                // change.
+                if (isPhoneCallMode(previousMode)) {
+                    setPhoneCallActive(true);
+                }
+                Log.d(TAG, "AudioManager started");
+            };
+            if (asyncAudioIpc) {
+                mainHandler.post(finishStart);
+            } else {
+                finishStart.run();
+            }
+        });
     }
 
     /**
@@ -296,7 +351,7 @@ public class WebRtcAudioManager {
      */
     void onAudioFocusChange(int focusChange) {
         if (audioFocusState.handle(focusChange) && amState == AudioManagerState.RUNNING) {
-            audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            ipcExecutor.execute(() -> audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION));
             if (externalAudioRouter != null) {
                 Log.d(TAG, "onAudioFocusChange: " + focusChange + ", route is owned externally");
                 return;
@@ -441,6 +496,7 @@ public class WebRtcAudioManager {
             return;
         }
         amState = AudioManagerState.UNINITIALIZED;
+        startGeneration++;
         externalAudioRouter = null;
         externalRoute.reset(AudioDevice.NONE);
 
@@ -448,7 +504,13 @@ public class WebRtcAudioManager {
         audioManager.unregisterAudioDeviceCallback(wiredAudioDeviceCallback);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             unregisterModeChangedListener();
+            if (communicationDeviceChangedListener != null) {
+                audioManager.removeOnCommunicationDeviceChangedListener(communicationDeviceChangedListener);
+                communicationDeviceChangedListener = null;
+            }
         }
+        cachedCommunicationDevice = null;
+        hasCachedCommunicationDevice = false;
         phoneCallPollHandler.removeCallbacks(phoneCallPollRunnable);
         phoneCallActive = false;
 
@@ -456,23 +518,27 @@ public class WebRtcAudioManager {
             bluetoothManager.stop();
         }
 
-        // Restore previously stored audio states.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-            setSpeakerphoneOn(savedIsSpeakerPhoneOn);
-        }
-        setMicrophoneMute(savedIsMicrophoneMute);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            clearCommunicationDevice();
-        }
-        audioManager.setMode(savedAudioMode);
-
-        // Abandon audio focus. Gives the previous focus owner, if any, focus.
-        if (audioFocusRequest != null) {
-            audioManager.abandonAudioFocusRequest(audioFocusRequest);
-            audioFocusRequest = null;
-        }
+        final AudioFocusRequest focusToAbandon = audioFocusRequest;
+        audioFocusRequest = null;
         audioFocusChangeListener = null;
-        Log.d(TAG, "Abandoned audio focus for VOICE_CALL streams");
+
+        ipcExecutor.execute(() -> {
+            // Restore previously stored audio states.
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                setSpeakerphoneOn(savedIsSpeakerPhoneOn);
+            }
+            setMicrophoneMuteNow(savedIsMicrophoneMute);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                clearCommunicationDeviceNow();
+            }
+            audioManager.setMode(savedAudioMode);
+
+            // Abandon audio focus. Gives the previous focus owner, if any, focus.
+            if (focusToAbandon != null) {
+                audioManager.abandonAudioFocusRequest(focusToAbandon);
+            }
+            Log.d(TAG, "Abandoned audio focus for VOICE_CALL streams");
+        });
 
         if (proximitySensor != null) {
             proximitySensor.stop();
@@ -721,6 +787,20 @@ public class WebRtcAudioManager {
                 boolean selected = audioManager.setCommunicationDevice(selectedDevice);
                 if (!selected) {
                     Log.w(TAG, "Failed to select communication device " + selectedDevice.getType());
+                } else if (asyncAudioIpc) {
+                    final int generation = startGeneration;
+                    ipcExecutor.execute(() -> {
+                        AudioDeviceInfo active = queryCommunicationDevice();
+                        mainHandler.post(() -> {
+                            if (amState == AudioManagerState.RUNNING && startGeneration == generation) {
+                                cachedCommunicationDevice = active;
+                                hasCachedCommunicationDevice = true;
+                                if (externalAudioRouter == null) {
+                                    notifyAudioRouteStateIfChanged(false);
+                                }
+                            }
+                        });
+                    });
                 }
                 return selected;
             }
@@ -757,6 +837,15 @@ public class WebRtcAudioManager {
     @RequiresApi(Build.VERSION_CODES.S)
     @Nullable
     private AudioDeviceInfo getCommunicationDevice() {
+        if (asyncAudioIpc && hasCachedCommunicationDevice) {
+            return cachedCommunicationDevice;
+        }
+        return queryCommunicationDevice();
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    @Nullable
+    private AudioDeviceInfo queryCommunicationDevice() {
         try {
             return audioManager.getCommunicationDevice();
         } catch (SecurityException exception) {
@@ -767,6 +856,13 @@ public class WebRtcAudioManager {
 
     @RequiresApi(Build.VERSION_CODES.S)
     private void clearCommunicationDevice() {
+        cachedCommunicationDevice = null;
+        hasCachedCommunicationDevice = false;
+        ipcExecutor.execute(this::clearCommunicationDeviceNow);
+    }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private void clearCommunicationDeviceNow() {
         try {
             audioManager.clearCommunicationDevice();
         } catch (SecurityException exception) {
@@ -779,13 +875,13 @@ public class WebRtcAudioManager {
      * pressed. Without this, the microphone stays silent although the call has it turned on.
      */
     public void unmuteSystemMicrophone() {
-        setMicrophoneMute(false);
+        ipcExecutor.execute(() -> setMicrophoneMuteNow(false));
     }
 
     /**
      * Sets the microphone mute state.
      */
-    private void setMicrophoneMute(boolean on) {
+    private void setMicrophoneMuteNow(boolean on) {
         boolean wasMuted = audioManager.isMicrophoneMute();
         if (wasMuted == on) {
             return;

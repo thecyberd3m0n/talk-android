@@ -21,13 +21,21 @@ import com.nextcloud.talk.api.NcApi
 import com.nextcloud.talk.call.TelecomAudioRoute
 import com.nextcloud.talk.call.TelecomManager
 import com.nextcloud.talk.data.user.model.User
+import com.nextcloud.talk.events.WebSocketCommunicationEvent
 import com.nextcloud.talk.models.json.capabilities.CapabilitiesDto
+import com.nextcloud.talk.models.json.capabilities.CapabilitiesListDto
+import com.nextcloud.talk.models.json.capabilities.CapabilitiesOCS
+import com.nextcloud.talk.models.json.capabilities.CapabilitiesOverall
 import com.nextcloud.talk.models.json.capabilities.SpreedCapabilityDto
 import com.nextcloud.talk.models.json.conversations.ConversationDto
 import com.nextcloud.talk.models.json.conversations.ConversationEnums
 import com.nextcloud.talk.models.json.conversations.RoomOCS
 import com.nextcloud.talk.models.json.conversations.RoomOverall
 import com.nextcloud.talk.models.json.generic.GenericOverall
+import com.nextcloud.talk.models.json.signaling.SignalingOverall
+import com.nextcloud.talk.models.json.signaling.settings.SignalingSettingsDto
+import com.nextcloud.talk.models.json.signaling.settings.SignalingSettingsOcs
+import com.nextcloud.talk.models.json.signaling.settings.SignalingSettingsOverall
 import com.nextcloud.talk.users.UserManager
 import com.nextcloud.talk.utils.CapabilitiesUtil
 import com.nextcloud.talk.utils.bundle.BundleKeys.KEY_CALL_VOICE_ONLY
@@ -38,6 +46,7 @@ import com.nextcloud.talk.utils.bundle.BundleKeys.KEY_IS_MODERATOR
 import com.nextcloud.talk.utils.bundle.BundleKeys.KEY_NOTIFICATION_TIMESTAMP
 import com.nextcloud.talk.utils.bundle.BundleKeys.KEY_PARTICIPANT_PERMISSION_CAN_PUBLISH_AUDIO
 import com.nextcloud.talk.utils.bundle.BundleKeys.KEY_PARTICIPANT_PERMISSION_CAN_PUBLISH_VIDEO
+import com.nextcloud.talk.utils.bundle.BundleKeys.KEY_RECORDING_STATE
 import com.nextcloud.talk.utils.bundle.BundleKeys.KEY_ROOM_ONE_TO_ONE
 import com.nextcloud.talk.utils.bundle.BundleKeys.KEY_ROOM_TOKEN
 import com.nextcloud.talk.utils.power.PowerManagerUtils
@@ -126,6 +135,8 @@ class CallForegroundServiceTest {
 
         whenever(mockNcApi.leaveCall(anyOrNull(), any(), anyOrNull()))
             .thenReturn(Observable.just(GenericOverall()))
+        whenever(mockNcApi.getSignalingSettings(anyOrNull(), any()))
+            .thenReturn(Observable.never())
         whenever(mockTelecomManager.audioRoute).thenReturn(telecomAudioRouteFlow)
         whenever(mockTelecomManager.isMuted).thenReturn(telecomMutedFlow)
         whenever(mockAudioManager.currentAudioDevice).thenReturn(AudioDevice.NONE)
@@ -143,7 +154,10 @@ class CallForegroundServiceTest {
         service.audioManagerFactory = { _, _, _ -> mockAudioManager }
         service.audioRouteReadyTimeoutMs = 500L
         service.engineExecutor = Executor { it.run() }
+        service.audioExecutor = Executor { it.run() }
         service.hasMicPermission = { true }
+        service.hasCameraPermission = { true }
+        service.hasNotificationPermission = { true }
         service.imageSegmenterAvailable = { true }
 
         collectedEffects.clear()
@@ -276,7 +290,8 @@ class CallForegroundServiceTest {
 
         assertEquals(conversation, service.callViewModel.currentConversation.value)
         assertEquals("sess-42", service.callViewModel.callSession)
-        assertEquals(2, service.callViewModel.recordingState)
+        assertEquals(2, service.callViewModel.recordingState.value)
+        assertEquals(1_700_000_000L, service.callViewModel.callStartTime.value)
         val holder = ApplicationWideCurrentRoomHolder.getInstance()
         assertEquals("sess-42", holder.session)
         assertEquals("room-a", holder.currentRoomToken)
@@ -307,7 +322,7 @@ class CallForegroundServiceTest {
         collectedEffects.clear()
         service.transitionCallStatus(CallStatus.CALLING_TIMEOUT)
         verify(mockTelecomManager).endCurrentCall("room-a")
-        assertTrue(collectedEffects.contains(CallUiEffect.TeardownCallEngine(shutDownView = false)))
+        verify(mockNcApi).leaveCall(anyOrNull(), any(), eq(null))
         assertFalse(collectedEffects.any { it is CallUiEffect.FinishAndRemoveTask })
     }
 
@@ -380,49 +395,50 @@ class CallForegroundServiceTest {
             Bundle().apply { putString(KEY_ROOM_TOKEN, "room-a") },
             buildUser(recordingConsentType = CapabilitiesUtil.RECORDING_CONSENT_NOT_REQUIRED)
         )
-        collectedEffects.clear()
+        clearInvocations(mockNcApi)
         service.checkRecordingConsentAndInitiate()
-        assertEquals(listOf(CallUiEffect.InitiateCallEngine), collectedEffects)
+        verify(mockNcApi).getSignalingSettings(anyOrNull(), any())
         assertFalse(service.callViewModel.showRecordingConsentDialog.value)
 
         service.attachSession(
             Bundle().apply { putString(KEY_ROOM_TOKEN, "room-a") },
             buildUser(recordingConsentType = CapabilitiesUtil.RECORDING_CONSENT_REQUIRED)
         )
-        collectedEffects.clear()
+        clearInvocations(mockNcApi)
         service.checkRecordingConsentAndInitiate()
         assertTrue(service.callViewModel.showRecordingConsentDialog.value)
-        assertTrue(collectedEffects.isEmpty())
+        verify(mockNcApi, never()).getSignalingSettings(anyOrNull(), any())
 
         service.attachSession(
             Bundle().apply { putString(KEY_ROOM_TOKEN, "room-a") },
             buildUser(recordingConsentType = CapabilitiesUtil.RECORDING_CONSENT_DEPEND_ON_CONVERSATION)
         )
-        collectedEffects.clear()
+        clearInvocations(mockNcApi)
         val roomOverall = RoomOverall().apply {
             ocs = RoomOCS().apply { data = ConversationDto(token = "room-a", recordingConsentRequired = 1) }
         }
         whenever(mockNcApi.getRoom(anyOrNull(), any())).thenReturn(Observable.just(roomOverall))
         service.checkRecordingConsentAndInitiate()
         assertTrue(service.callViewModel.showRecordingConsentDialog.value)
-        assertTrue(collectedEffects.isEmpty())
+        verify(mockNcApi, never()).getSignalingSettings(anyOrNull(), any())
     }
 
     @Test
     fun `onRecordingConsentDecision initiates on accept and hangs up on decline`() {
         service.attachSession(Bundle().apply { putString(KEY_ROOM_TOKEN, "room-a") }, buildUser())
         service.callViewModel.showRecordingConsentDialog.value = true
+        clearInvocations(mockNcApi)
         collectedEffects.clear()
 
         service.onRecordingConsentDecision(accepted = true)
         assertTrue(service.callViewModel.recordingConsentGiven)
         assertFalse(service.callViewModel.showRecordingConsentDialog.value)
-        assertEquals(listOf(CallUiEffect.InitiateCallEngine), collectedEffects)
+        verify(mockNcApi).getSignalingSettings(anyOrNull(), any())
 
         collectedEffects.clear()
         service.onRecordingConsentDecision(accepted = false)
         assertFalse(service.callViewModel.recordingConsentGiven)
-        assertTrue(collectedEffects.contains(CallUiEffect.TeardownCallEngine(shutDownView = true)))
+        verify(mockNcApi).leaveCall(anyOrNull(), any(), eq(null))
         assertTrue(collectedEffects.any { it is CallUiEffect.FinishAndRemoveTask })
     }
 
@@ -456,9 +472,10 @@ class CallForegroundServiceTest {
 
         service.attachSession(Bundle().apply { putString(KEY_ROOM_TOKEN, "room-a") }, user)
         service.transitionCallStatus(CallStatus.RECONNECTING)
+        clearInvocations(mockNcApi)
         collectedEffects.clear()
         service.hangup(shutDownView = false, endCallForAll = false)
-        assertTrue(collectedEffects.contains(CallUiEffect.InitiateCallEngine))
+        verify(mockNcApi).getSignalingSettings(anyOrNull(), any())
 
         service.attachSession(Bundle().apply { putString(KEY_ROOM_TOKEN, "room-a") }, user)
         service.onConversationUpdated(
@@ -746,7 +763,6 @@ class CallForegroundServiceTest {
         service.hangup(shutDownView = true, endCallForAll = false)
 
         // Activity finish effect is emitted immediately without waiting for PeerConnection disposal.
-        assertTrue(collectedEffects.contains(CallUiEffect.TeardownCallEngine(shutDownView = true)))
         assertTrue(collectedEffects.any { it is CallUiEffect.FinishAndRemoveTask })
         verify(mockWrapper, never()).removePeerConnection()
         assertFalse(shadowOf(service).isStoppedBySelf)
@@ -852,6 +868,198 @@ class CallForegroundServiceTest {
 
         service.updateScreenSharePermission(fromSignaling = false)
         assertFalse(service.callViewModel.isScreenSharingAllowed.value)
+    }
+
+    @Test
+    fun `call survives activity detach and matches same room for re-attachment while detecting other rooms`() {
+        val mockAudioTrack: AudioTrack = mock()
+        val mockVideoTrack: VideoTrack = mock()
+        service.initWebRtcNativeForTest = {
+            service.localAudioTrack = mockAudioTrack
+            service.localVideoTrack = mockVideoTrack
+        }
+
+        service.attachSession(
+            Bundle().apply {
+                putString(KEY_ROOM_TOKEN, "room-live")
+                putString(KEY_CONVERSATION_NAME, "Room Live")
+                putBoolean(KEY_CALL_VOICE_ONLY, false)
+                putBoolean(KEY_PARTICIPANT_PERMISSION_CAN_PUBLISH_AUDIO, true)
+                putBoolean(KEY_PARTICIPANT_PERMISSION_CAN_PUBLISH_VIDEO, true)
+            },
+            buildUser()
+        )
+        service.isActivityAttached = true
+        service.startWebRtcEngine(hasMicPermission = true, autoEnableMic = true, autoEnableCam = true)
+        service.transitionCallStatus(CallStatus.IN_CONVERSATION)
+        clearInvocations(mockNcApi, mockTelecomManager)
+
+        // Simulates CallActivity.onDestroy() unbinding without calling hangup().
+        service.isActivityAttached = false
+
+        assertTrue(service.callViewModel.isSessionAttached)
+        assertFalse(service.callViewModel.isLeaving)
+        assertEquals(CallStatus.IN_CONVERSATION, service.callViewModel.status.value)
+        assertTrue(service.webRtcEngineStarted)
+        assertTrue(service.callViewModel.microphoneOn.value)
+        assertTrue(service.callViewModel.videoOn.value)
+        verify(mockNcApi, never()).leaveCall(anyOrNull(), any(), anyOrNull())
+        verify(mockTelecomManager, never()).endCurrentCall(anyOrNull())
+
+        val sameRoomIntent = Intent().apply {
+            putExtra(KEY_ROOM_TOKEN, "room-live")
+            putExtra(KEY_INTERNAL_USER_ID, 7L)
+        }
+        val otherRoomIntent = Intent().apply {
+            putExtra(KEY_ROOM_TOKEN, "room-other")
+            putExtra(KEY_INTERNAL_USER_ID, 7L)
+        }
+        val otherUserIntent = Intent().apply {
+            putExtra(KEY_ROOM_TOKEN, "room-live")
+            putExtra(KEY_INTERNAL_USER_ID, 99L)
+        }
+        assertTrue(service.isSessionFor(sameRoomIntent, 7L))
+        assertTrue(service.isSessionFor(Intent(), 7L))
+        assertFalse(service.isSessionFor(otherRoomIntent, 7L))
+        assertFalse(service.isSessionFor(otherUserIntent, 7L))
+    }
+
+    @Test
+    fun `internal No-MCU signaling joins call and runs pull loop autonomously without an attached activity`() {
+        val user = buildUser()
+        val settingsOverall = SignalingSettingsOverall().apply {
+            ocs = SignalingSettingsOcs().apply { settings = SignalingSettingsDto() }
+        }
+        val capabilitiesOverall = CapabilitiesOverall().apply {
+            ocs = CapabilitiesOCS().apply {
+                data = CapabilitiesListDto().apply { capabilities = user.capabilities }
+            }
+        }
+        val conversation = ConversationDto(
+            token = "room-nomcu",
+            sessionId = "sess-self",
+            callRecording = 1,
+            callStartTime = 1_700_000_500L
+        )
+        val roomOverall = RoomOverall().apply { ocs = RoomOCS().apply { data = conversation } }
+
+        whenever(mockNcApi.getSignalingSettings(anyOrNull(), any())).thenReturn(Observable.just(settingsOverall))
+        whenever(mockNcApi.getCapabilities(anyOrNull(), any())).thenReturn(Observable.just(capabilitiesOverall))
+        whenever(mockNcApi.joinRoom(anyOrNull(), any(), anyOrNull())).thenReturn(Observable.just(roomOverall))
+        whenever(mockNcApi.joinCall(anyOrNull(), any(), any(), any(), any()))
+            .thenReturn(Observable.just(GenericOverall()))
+        whenever(mockNcApi.getRoom(anyOrNull(), any())).thenReturn(Observable.just(roomOverall))
+        whenever(mockNcApi.pullSignalingMessages(anyOrNull(), any())).thenReturn(Observable.never<SignalingOverall>())
+
+        service.attachSession(
+            Bundle().apply {
+                putString(KEY_ROOM_TOKEN, "room-nomcu")
+                putString(KEY_CONVERSATION_NAME, "Room No-MCU")
+                putBoolean(KEY_PARTICIPANT_PERMISSION_CAN_PUBLISH_AUDIO, true)
+            },
+            user
+        )
+        service.isActivityAttached = false
+        service.checkRecordingConsentAndInitiate()
+
+        assertFalse(service.hasExternalSignalingServer)
+        assertFalse(service.hasMCU)
+        assertEquals(CallStatus.JOINED, service.callViewModel.status.value)
+        assertEquals("sess-self", service.callViewModel.callSession)
+        assertEquals(1, service.callViewModel.recordingState.value)
+        assertEquals(1_700_000_500L, service.callViewModel.callStartTime.value)
+        assertTrue(ApplicationWideCurrentRoomHolder.getInstance().isInCall)
+        verify(mockNcApi).pullSignalingMessages(anyOrNull(), any())
+    }
+
+    @Test
+    fun `WebSocket recordingStatus and repeated roomJoinFailed are handled inside service`() {
+        service.attachSession(Bundle().apply { putString(KEY_ROOM_TOKEN, "room-ws") }, buildUser())
+        collectedEffects.clear()
+
+        service.onMessageEvent(
+            WebSocketCommunicationEvent(
+                "recordingStatus",
+                hashMapOf(KEY_RECORDING_STATE to "2")
+            )
+        )
+        assertEquals(2, service.callViewModel.recordingState.value)
+
+        service.callViewModel.roomJoinRefreshes = com.nextcloud.talk.activities.CallViewModel.MAX_ROOM_JOIN_REFRESHES
+        service.onMessageEvent(WebSocketCommunicationEvent("roomJoinFailed", hashMapOf()))
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertTrue(collectedEffects.contains(CallUiEffect.ShowToast(R.string.nc_call_join_failed)))
+        assertTrue(service.callViewModel.isLeaving)
+        verify(mockNcApi).leaveCall(anyOrNull(), any(), eq(null))
+    }
+
+    @Test
+    fun `startCallPrimitives gates foreground service on mic and notification permissions`() {
+        val user = buildUser()
+        service.initWebRtcNativeForTest = { }
+        service.hasMicPermission = { true }
+        service.hasNotificationPermission = { false }
+        collectedEffects.clear()
+
+        service.startCall(Bundle().apply { putString(KEY_ROOM_TOKEN, "room-no-notif") }, user)
+
+        assertTrue(service.webRtcEngineStarted)
+        assertFalse(service.callViewModel.isForegroundServiceActive)
+        assertTrue(collectedEffects.contains(CallUiEffect.ShowNotificationPermissionHint))
+        verify(mockNcApi).getSignalingSettings(anyOrNull(), any())
+        verify(mockAudioManager).start(any(), any(), anyOrNull(), any(), any())
+
+        clearInvocations(mockNcApi, mockAudioManager)
+        service.hangup(shutDownView = true, endCallForAll = false)
+        service.hasMicPermission = { false }
+        service.hasNotificationPermission = { true }
+        collectedEffects.clear()
+
+        service.startCall(Bundle().apply { putString(KEY_ROOM_TOKEN, "room-no-mic") }, user)
+
+        assertTrue(service.webRtcEngineStarted)
+        assertFalse(service.callViewModel.isForegroundServiceActive)
+        assertFalse(collectedEffects.contains(CallUiEffect.ShowNotificationPermissionHint))
+        verify(mockNcApi).getSignalingSettings(anyOrNull(), any())
+        verify(mockAudioManager).start(any(), any(), anyOrNull(), any(), any())
+
+        clearInvocations(mockNcApi, mockAudioManager)
+        service.hangup(shutDownView = true, endCallForAll = false)
+        service.hasMicPermission = { true }
+        service.hasNotificationPermission = { true }
+        collectedEffects.clear()
+
+        service.startCall(Bundle().apply { putString(KEY_ROOM_TOKEN, "room-ok") }, user)
+
+        assertTrue(service.webRtcEngineStarted)
+        assertTrue(service.callViewModel.isForegroundServiceActive)
+        assertFalse(collectedEffects.contains(CallUiEffect.ShowNotificationPermissionHint))
+    }
+
+    @Test
+    fun `ACTION_START_CALL is idempotent on an already live session`() {
+        val user = buildUser()
+        service.initWebRtcNativeForTest = { }
+        service.hasNotificationPermission = { false }
+        val extras = Bundle().apply {
+            putString(KEY_ROOM_TOKEN, "room-fast")
+            putString(KEY_CONVERSATION_NAME, "Fast Room")
+        }
+        val startIntent = Intent()
+            .setAction(CallForegroundService.ACTION_START_CALL)
+            .putExtra(CallForegroundService.EXTRA_CALL_INTENT_EXTRAS, extras)
+            .putExtra(KEY_INTERNAL_USER_ID, 7L)
+
+        service.startCall(extras, user)
+        assertTrue(service.webRtcEngineStarted)
+        verify(mockNcApi, times(1)).getSignalingSettings(anyOrNull(), any())
+        verify(mockAudioManager, times(1)).start(any(), any(), anyOrNull(), any(), any())
+
+        val result = service.onStartCommand(startIntent, 0, 1)
+        assertEquals(Service.START_STICKY, result)
+        verify(mockNcApi, times(1)).getSignalingSettings(anyOrNull(), any())
+        verify(mockAudioManager, times(1)).start(any(), any(), anyOrNull(), any(), any())
     }
 
     private fun buildUser(current: Boolean = true, recordingConsentType: Int = 0): User {

@@ -10,6 +10,7 @@ import android.app.Application
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioManager
+import android.os.Looper
 import com.nextcloud.talk.webrtc.WebRtcAudioManager.AudioDevice
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -20,6 +21,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.util.ArrayDeque
+import java.util.concurrent.Executor
 
 /**
  * Startup audio-routing behavior of [WebRtcAudioManager] for direct default selection and
@@ -80,5 +83,43 @@ class WebRtcAudioManagerStartupTest {
         assertFalse(systemAudioManager.isSpeakerphoneOn)
 
         manager.stop()
+    }
+
+    @Test
+    fun `start with async ipcExecutor offloads setMode off main thread and stop restores saved mode in order`() {
+        val app = RuntimeEnvironment.getApplication()
+        shadowOf(app.packageManager).setSystemFeature(PackageManager.FEATURE_TELEPHONY, true)
+        val systemAudioManager = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        systemAudioManager.mode = AudioManager.MODE_NORMAL
+        val queue = ArrayDeque<Runnable>()
+        val ipcExecutor = Executor { queue.addLast(it) }
+        val reportedDevices = mutableListOf<AudioDevice>()
+
+        val manager = WebRtcAudioManager.create(app, false, null, ipcExecutor)
+        manager.start(
+            { selected, _ -> reportedDevices.add(selected) },
+            AudioDevice.SPEAKER_PHONE,
+            null,
+            AudioDevice.NONE,
+            emptySet()
+        )
+
+        // Main thread returned without blocking on AudioManager.setMode
+        assertEquals(AudioManager.MODE_NORMAL, systemAudioManager.mode)
+        assertTrue(reportedDevices.isEmpty())
+
+        while (queue.isNotEmpty()) queue.removeFirst().run()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertEquals(AudioManager.MODE_IN_COMMUNICATION, systemAudioManager.mode)
+        assertEquals(AudioDevice.SPEAKER_PHONE, manager.currentAudioDevice)
+        assertEquals(listOf(AudioDevice.SPEAKER_PHONE), reportedDevices)
+
+        manager.stop()
+        // Stop restore also runs on ipcExecutor without blocking main thread
+        assertEquals(AudioManager.MODE_IN_COMMUNICATION, systemAudioManager.mode)
+
+        while (queue.isNotEmpty()) queue.removeFirst().run()
+        assertEquals(AudioManager.MODE_NORMAL, systemAudioManager.mode)
     }
 }

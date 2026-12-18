@@ -70,14 +70,17 @@ data class CallAudioUiState(
 )
 
 sealed interface CallUiEffect {
-    data object InitiateCallEngine : CallUiEffect
-    data class TeardownCallEngine(val shutDownView: Boolean) : CallUiEffect
     data class FinishAndRemoveTask(val pendingCallIntent: Intent? = null) : CallUiEffect
     data class OpenConversationListAndFinish(val userId: Long) : CallUiEffect
     data class SwitchToBreakoutChatAndFinish(val userId: Long, val roomToken: String, val isVoiceOnly: Boolean) :
         CallUiEffect
 
+    data class EnsureLocalNetworkPermission(val urls: List<String?>) : CallUiEffect
+    data object ShowNotificationPermissionHint : CallUiEffect
     data class ShowErrorSnackbar(@StringRes val messageRes: Int) : CallUiEffect
+    data class ShowToast(@StringRes val messageRes: Int) : CallUiEffect
+    data class ShowReaction(val emoji: String, val displayName: String) : CallUiEffect
+    data class ShowRaisedHand(val displayName: String) : CallUiEffect
 }
 
 class CallViewModel(
@@ -112,6 +115,9 @@ class CallViewModel(
     val isBackgroundBlurEnabled = MutableStateFlow(false)
     val isWebRtcReady = MutableStateFlow(false)
     val showRecordingConsentDialog = MutableStateFlow(false)
+    val recordingState = MutableStateFlow(0)
+    val callStartTime = MutableStateFlow(0L)
+    val othersInCall = MutableStateFlow(false)
 
     @Volatile
     var roomToken: String = ""
@@ -166,9 +172,6 @@ class CallViewModel(
 
     @Volatile
     var isBreakoutRoom: Boolean = false
-
-    @Volatile
-    var recordingState: Int = 0
 
     @Volatile
     var recordingConsentGiven: Boolean = false
@@ -505,7 +508,9 @@ class CallViewModel(
             isIncomingCallFromNotification = false
             notificationId = 0
             isBreakoutRoom = false
-            recordingState = 0
+            recordingState.value = 0
+            callStartTime.value = 0L
+            othersInCall.value = false
             recordingConsentGiven = false
             isForegroundServiceActive = false
             currentConversation.value = null
